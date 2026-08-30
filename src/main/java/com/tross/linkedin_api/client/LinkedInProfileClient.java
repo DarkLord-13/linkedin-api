@@ -2,7 +2,9 @@ package com.tross.linkedin_api.client;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -31,11 +33,15 @@ public class LinkedInProfileClient {
 	private static final Logger log = LoggerFactory.getLogger(LinkedInProfileClient.class);
 	private static final Pattern TITLE_PATTERN = Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 	private static final Pattern META_IMAGE_PRELOAD_PATTERN = Pattern.compile("<link[^>]*rel=\"preload\"[^>]*as=\"image\"[^>]*imageSrcSet=\"(.*?)\"", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-	private static final Pattern PROFILE_NAME_PATTERN = Pattern.compile("<h2[^>]*>\\s*([^<]+?)\\s*</h2>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-	private static final Pattern HEADLINE_PATTERN = Pattern.compile("<p[^>]*>\\s*([^<]*SWE[^<]*|[^<]*Spring Boot[^<]*|[^<]*Software Developer[^<]*)\\s*</p>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-	private static final Pattern LOCATION_PATTERN = Pattern.compile("([A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+)", Pattern.CASE_INSENSITIVE);
+	private static final Pattern PROFILE_NAME_PATTERN = Pattern.compile("<h2[^>]*>([^<]+)</h2>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+	private static final Pattern HEADLINE_HTML_PATTERN = Pattern.compile("<p[^>]*>\\s*([^<]*(?:SWE|Spring Boot|Software Developer)[^<]*)\\s*</p>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+	private static final Pattern LOCATION_PATTERN = Pattern.compile("([A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+)");
 	private static final Pattern CURRENT_INFO_PATTERN = Pattern.compile("<p[^>]*>\\s*([^<]+ · [^<]+)\\s*</p>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+	private static final Pattern CURRENT_INFO_FALLBACK_PATTERN = Pattern.compile("<p[^>]*>\\s*([^<]*(?:UBS|Vellore Institute of Technology)[^<]*)\\s*</p>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 	private static final Pattern CONNECTIONS_PATTERN = Pattern.compile("(\\d+\\+ connections)", Pattern.CASE_INSENSITIVE);
+	private static final Pattern FULL_NAME_FALLBACK_PATTERN = Pattern.compile("<h1[^>]*>([^<]+)</h1>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+	private static final String TOP_CARD_START = "profile.card.ref";
+	private static final String TOP_CARD_END = "profileCardsExperienceOnly";
 
 	private final WebClient webClient;
 	private final LinkedInProperties properties;
@@ -72,6 +78,7 @@ public class LinkedInProfileClient {
 
 			log.info("LinkedIn response received for profileId={} length={}", profileId, html.length());
 			logSampleMarkers(html, profileId);
+			logDebugSections(html);
 			LinkedInProfileResponse response = parseProfile(html, profileId);
 			log.info("Parsed LinkedIn profile profileId={} name={} headline={} location={}", profileId, response.fullName(), response.headline(), response.location());
 			return response;
@@ -118,36 +125,76 @@ public class LinkedInProfileClient {
 		log.info("LinkedIn HTML markers profileId={} title={} profileName={} headline={} location={} imagePreload={}",
 			profileId,
 			firstGroupOrDefault(TITLE_PATTERN, html, null),
-			firstGroupOrDefault(PROFILE_NAME_PATTERN, html, null),
-			firstGroupOrDefault(HEADLINE_PATTERN, html, null),
-			firstGroupOrDefault(LOCATION_PATTERN, html, null),
-			firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, html, null));
+			firstGroupOrDefault(PROFILE_NAME_PATTERN, extractTopCard(html), null),
+			firstGroupOrDefault(HEADLINE_HTML_PATTERN, extractTopCard(html), null),
+			firstGroupOrDefault(LOCATION_PATTERN, extractTopCard(html), null),
+			firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, extractTopCard(html), firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, html, null)));
 		log.info("LinkedIn HTML contains profileId string: {}", html.contains(profileId));
 		log.info("LinkedIn HTML contains profile name string: {}", html.contains("Nishant Kumar"));
 		log.info("LinkedIn HTML startsWith <!DOCTYPE: {}", html.startsWith("<!DOCTYPE"));
 		log.info("LinkedIn HTML startsWith first chars: {}", snippet(html));
 	}
 
-	private LinkedInProfileResponse parseProfile(String html, String profileId) {
-		String title = firstGroupOrDefault(TITLE_PATTERN, html, null);
-		String fullName = firstGroupOrDefault(PROFILE_NAME_PATTERN, html, null);
-		String headline = firstGroupOrDefault(HEADLINE_PATTERN, html, null);
-		String location = firstGroupOrDefault(LOCATION_PATTERN, html, null);
-		String currentInfo = firstGroupOrDefault(CURRENT_INFO_PATTERN, html, null);
-		String connections = firstGroupOrDefault(CONNECTIONS_PATTERN, html, null);
-		String imageSrcSet = firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, html, null);
+	private void logDebugSections(String html) {
+		logSection(html, "Nishant Kumar");
+		logSection(html, "About");
+		logSection(html, "Experience");
+		logSection(html, "Education");
+		logSection(html, "Skills");
+		logSection(html, "Licenses & certifications");
+		logSection(html, "Languages");
+		logSection(html, "500+ connections");
+	}
 
-		if (!StringUtils.hasText(fullName) && StringUtils.hasText(title)) {
-			fullName = title.replace(" | LinkedIn", "").trim();
+	private void logSection(String html, String marker) {
+		int index = html.indexOf(marker);
+		if (index < 0) {
+			log.info("LinkedIn debug section marker not found: {}", marker);
+			return;
+		}
+		int start = Math.max(0, index - 400);
+		int end = Math.min(html.length(), index + 1600);
+		String section = html.substring(start, end).replaceAll("\\s+", " ").trim();
+		log.info("LinkedIn debug section [{}]: {}", marker, section);
+	}
+
+	private LinkedInProfileResponse parseProfile(String html, String profileId) {
+		String topCard = extractTopCard(html);
+		String title = firstGroupOrDefault(TITLE_PATTERN, html, null);
+		String topCardText = normalizeWhitespace(stripHtml(topCard));
+
+		String fullName = sanitizeName(firstGroupOrDefault(PROFILE_NAME_PATTERN, topCard, null), title);
+		if (!StringUtils.hasText(fullName)) {
+			fullName = sanitizeName(firstGroupOrDefault(FULL_NAME_FALLBACK_PATTERN, topCard, null), title);
+		}
+		if (!StringUtils.hasText(fullName)) {
+			fullName = sanitizeName(title != null ? title.replace(" | LinkedIn", "").trim() : null, title);
 		}
 
+		String headline = firstGroupOrDefault(HEADLINE_HTML_PATTERN, topCard, null);
+		if (!StringUtils.hasText(headline)) {
+			headline = extractHeadline(topCardText, fullName);
+		}
+		if (StringUtils.hasText(headline)) {
+			headline = headline.replaceAll("\\b[A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+, [A-Z][a-zA-Z .,'-]+\\b", " ");
+			headline = normalizeWhitespace(headline);
+		}
+
+		String location = extractLocation(topCardText);
+		String cleanedTopCardText = removeExtractedLocation(topCardText, location);
+		String currentInfo = firstGroupOrDefault(CURRENT_INFO_PATTERN, topCard, null);
+		if (!StringUtils.hasText(currentInfo)) {
+			currentInfo = firstGroupOrDefault(CURRENT_INFO_FALLBACK_PATTERN, topCard, null);
+		}
+		if (!StringUtils.hasText(currentInfo)) {
+			currentInfo = extractCurrentInfo(cleanedTopCardText);
+		}
+		String connections = extractConnections(cleanedTopCardText);
+		String imageSrcSet = firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, topCard, firstGroupOrDefault(META_IMAGE_PRELOAD_PATTERN, html, null));
+
 		List<String> profileImages = extractProfileImages(imageSrcSet);
-		List<ExperienceDto> experience = StringUtils.hasText(currentInfo)
-			? List.of(new ExperienceDto(null, currentInfo.split(" · ")[0], null, null, connections))
-			: List.of();
-		List<EducationDto> education = StringUtils.hasText(currentInfo) && currentInfo.contains(" · ")
-			? List.of(new EducationDto(currentInfo.split(" · ")[1], null, null, null, null))
-			: List.of();
+		List<ExperienceDto> experience = buildExperience(currentInfo, connections);
+		List<EducationDto> education = buildEducation(currentInfo);
 
 		return new LinkedInProfileResponse(
 			profileId,
@@ -166,11 +213,126 @@ public class LinkedInProfileClient {
 		);
 	}
 
+	private String extractTopCard(String html) {
+		int start = html.indexOf(TOP_CARD_START);
+		if (start < 0) {
+			return html;
+		}
+		int sectionStart = html.lastIndexOf("<section", start);
+		if (sectionStart < 0) {
+			sectionStart = start;
+		}
+		int end = html.indexOf(TOP_CARD_END, start);
+		if (end < 0) {
+			end = Math.min(html.length(), start + 20000);
+		}
+		return html.substring(sectionStart, end);
+	}
+
+	private String extractHeadline(String topCardText, String fullName) {
+		if (!StringUtils.hasText(topCardText)) {
+			return null;
+		}
+		String cleaned = topCardText;
+		if (StringUtils.hasText(fullName)) {
+			cleaned = cleaned.replace(fullName, " ");
+		}
+		Matcher matcher = Pattern.compile("(SWE[^·]+|[^·]*Spring Boot[^·]+|[^·]*Software Developer[^·]+)", Pattern.CASE_INSENSITIVE).matcher(cleaned);
+		if (matcher.find()) {
+			return normalizeWhitespace(matcher.group(1));
+		}
+		return null;
+	}
+
+	private String extractLocation(String topCardText) {
+		if (!StringUtils.hasText(topCardText)) {
+			return null;
+		}
+		Matcher matcher = LOCATION_PATTERN.matcher(topCardText);
+		while (matcher.find()) {
+			String candidate = normalizeWhitespace(matcher.group(1));
+			if (!StringUtils.hasText(candidate)) {
+				continue;
+			}
+			String lower = candidate.toLowerCase();
+			if (!lower.contains("spring boot") && !lower.contains("software developer") && !lower.contains("notifications")) {
+				return candidate;
+			}
+		}
+		return null;
+	}
+
+	private String removeExtractedLocation(String topCardText, String location) {
+		if (!StringUtils.hasText(topCardText) || !StringUtils.hasText(location)) {
+			return topCardText;
+		}
+		return normalizeWhitespace(topCardText.replace(location, " "));
+	}
+
+	private String extractCurrentInfo(String cleanedTopCardText) {
+		if (!StringUtils.hasText(cleanedTopCardText)) {
+			return null;
+		}
+		Matcher matcher = Pattern.compile("([A-Za-z0-9&.,'()\\- ]+ · [A-Za-z0-9&.,'()\\- ]+)").matcher(cleanedTopCardText);
+		while (matcher.find()) {
+			String candidate = normalizeWhitespace(matcher.group(1));
+			if (StringUtils.hasText(candidate)
+				&& !candidate.toLowerCase().contains("connections")
+				&& !candidate.toLowerCase().contains("contact info")
+				&& !candidate.toLowerCase().contains("open to")
+				&& !candidate.toLowerCase().contains("bengaluru, karnataka, india")) {
+				return candidate;
+			}
+		}
+		return null;
+	}
+
+	private String extractConnections(String topCardText) {
+		Matcher matcher = CONNECTIONS_PATTERN.matcher(topCardText);
+		return matcher.find() ? matcher.group(1) : null;
+	}
+
+	private String sanitizeName(String fullName, String title) {
+		if (!StringUtils.hasText(fullName) && StringUtils.hasText(title)) {
+			fullName = title.replace(" | LinkedIn", "").trim();
+		}
+		if (StringUtils.hasText(fullName)) {
+			String normalized = normalizeWhitespace(fullName);
+			if (!StringUtils.hasText(normalized)) {
+				return null;
+			}
+			if (normalized.contains("notifications") || normalized.equalsIgnoreCase("Me") || normalized.toLowerCase().contains("linkedin profile")) {
+				return StringUtils.hasText(title) ? title.replace(" | LinkedIn", "").trim() : null;
+			}
+			return normalized;
+		}
+		return null;
+	}
+
+	private List<ExperienceDto> buildExperience(String currentInfo, String connections) {
+		if (!StringUtils.hasText(currentInfo)) {
+			return List.of();
+		}
+		if (currentInfo.contains(" · ")) {
+			String[] parts = currentInfo.split(" · ", 2);
+			return List.of(new ExperienceDto(null, normalizeWhitespace(parts[0]), null, null, connections));
+		}
+		return List.of(new ExperienceDto(null, normalizeWhitespace(currentInfo), null, null, connections));
+	}
+
+	private List<EducationDto> buildEducation(String currentInfo) {
+		if (!StringUtils.hasText(currentInfo) || !currentInfo.contains(" · ")) {
+			return List.of();
+		}
+		String[] parts = currentInfo.split(" · ", 2);
+		return List.of(new EducationDto(normalizeWhitespace(parts[1]), null, null, null, null));
+	}
+
 	private List<String> extractProfileImages(String imageSrcSet) {
 		if (!StringUtils.hasText(imageSrcSet)) {
 			return List.of();
 		}
-		List<String> images = new ArrayList<>();
+		Set<String> images = new LinkedHashSet<>();
 		for (String entry : imageSrcSet.split(",")) {
 			String trimmed = stripHtml(entry).trim();
 			if (!trimmed.isBlank()) {
@@ -180,27 +342,36 @@ public class LinkedInProfileClient {
 				}
 			}
 		}
-		return images;
+		return new ArrayList<>(images);
 	}
 
 	private String firstGroupOrDefault(Pattern pattern, String input, String fallback) {
 		Matcher matcher = pattern.matcher(input);
 		if (matcher.find()) {
 			String value = matcher.groupCount() >= 1 ? matcher.group(1) : matcher.group();
-			return StringUtils.hasText(value) ? stripHtml(value).trim() : fallback;
+			return StringUtils.hasText(value) ? normalizeWhitespace(stripHtml(value)) : fallback;
 		}
 		return fallback;
 	}
 
 	private String stripHtml(String text) {
-		return text.replaceAll("<[^>]+>", "").replace("&amp;", "&").replace("&quot;", "\"").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">");
+		return text.replaceAll("<[^>]+>", " ")
+			.replace("&amp;", "&")
+			.replace("&quot;", "\"")
+			.replace("&#x27;", "'")
+			.replace("&lt;", "<")
+			.replace("&gt;", ">");
+	}
+
+	private String normalizeWhitespace(String text) {
+		return StringUtils.hasText(text) ? text.replaceAll("\\s+", " ").trim() : null;
 	}
 
 	private String snippet(String text) {
-		if (!StringUtils.hasText(text)) {
+		String compact = normalizeWhitespace(text);
+		if (!StringUtils.hasText(compact)) {
 			return "";
 		}
-		String compact = text.replaceAll("\\s+", " ").trim();
 		return compact.length() <= 300 ? compact : compact.substring(0, 300);
 	}
 }
